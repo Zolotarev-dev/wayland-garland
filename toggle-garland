@@ -1,0 +1,572 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+DEFAULT_GARLAND_SCRIPT="$SCRIPT_DIR/garland.py"
+PYTHON_BIN="${GARLAND_PYTHON:-python3}"
+
+RUNTIME_FALLBACK_PREFIX="garland"
+INSTANCE_LOCK_FILE_NAME="garland.lock"
+LOCK_FILE_NAME="garland.toggle.lock"
+PID_FILE_NAME="garland.pid"
+LOG_FILE_NAME="garland.log"
+
+START_TIMEOUT_MS=3000
+SIGTERM_TIMEOUT_MS=5000
+SIGKILL_TIMEOUT_MS=2000
+POLL_INTERVAL_MS=100
+POLL_SLEEP="0.1"
+STARTUP_STABILITY_SLEEP="0.15"
+
+RUNTIME_DIR=""
+INSTANCE_LOCK_FILE=""
+PID_FILE=""
+LOCK_FILE=""
+LOG_FILE=""
+GARLAND_SCRIPT="${GARLAND_SCRIPT:-}"
+PYTHON_REAL=""
+PID_FILE_CONTENT=""
+
+# Безопасно открывает лог (O_NOFOLLOW|O_APPEND|O_NONBLOCK, проверка типа/владельца/прав)
+# и только затем заменяет себя процессом garland, сохраняя PID. Запускается через
+# setsid -f, поэтому launch-pid файл пишется до открытия лога.
+SAFE_EXEC_HELPER='
+import os
+import stat
+import sys
+
+
+def write_launch_pid(path):
+    if not path:
+        return
+    fd = -1
+    try:
+        flags = (
+            os.O_WRONLY
+            | os.O_TRUNC
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(path, flags)
+        os.write(fd, (str(os.getpid()) + "\n").encode("ascii"))
+    except OSError:
+        pass
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def open_log(path):
+    flags = (
+        os.O_WRONLY
+        | os.O_APPEND
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.getuid()
+            or (st.st_mode & 0o077) != 0
+            or (st.st_mode & 0o600) != 0o600
+        ):
+            raise OSError("unsafe log file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+launch_path, log_path, python_bin, script_path = sys.argv[1:5]
+write_launch_pid(launch_path)
+try:
+    log_fd = open_log(log_path)
+except OSError:
+    sys.exit(1)
+os.dup2(log_fd, 1)
+os.dup2(log_fd, 2)
+if log_fd > 2:
+    os.close(log_fd)
+try:
+    os.execvp(python_bin, [python_bin, script_path])
+except OSError as exc:
+    try:
+        message = "toggle-garland: cannot execute interpreter: %s\n" % (exc,)
+        os.write(2, message.encode("utf-8", "replace"))
+    except OSError:
+        pass
+    sys.exit(1)
+'
+
+log_file_is_safe() {
+    local file=$1 mode
+    if [[ ! -f $file || -L $file || ! -O $file ]]; then
+        return 1
+    fi
+    mode=$(stat -c '%a' -- "$file" 2>/dev/null) || return 1
+    [[ $mode =~ ^[0-7]+$ ]] || return 1
+    if (( (8#$mode & 8#077) != 0 )); then
+        return 1
+    fi
+    if (( (8#$mode & 8#600) != 8#600 )); then
+        return 1
+    fi
+    return 0
+}
+
+append_log_line() {
+    local line=$1
+    if [[ -z ${LOG_FILE:-} ]]; then
+        return 1
+    fi
+    if ! log_file_is_safe "$LOG_FILE"; then
+        if ! create_private_file "$LOG_FILE"; then
+            return 1
+        fi
+        if ! log_file_is_safe "$LOG_FILE"; then
+            return 1
+        fi
+    fi
+    if printf '%s\n' "$line" | dd of="$LOG_FILE" oflag=nofollow,append,nonblock conv=notrunc status=none 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+log_msg() {
+    if [[ -n ${LOG_FILE:-} ]]; then
+        local ts line
+        ts=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null) || ts="unknown-time"
+        line="$ts toggle-garland: $*"
+        append_log_line "$line" || true
+    fi
+    return 0
+}
+
+fail() {
+    log_msg "$*"
+    printf 'toggle-garland: %s\n' "$*" >&2
+    exit 1
+}
+
+check_private_dir() {
+    local dir=$1 mode
+    if [[ ! -d $dir || -L $dir || ! -O $dir ]]; then
+        return 1
+    fi
+    if [[ ! -w $dir || ! -x $dir ]]; then
+        return 1
+    fi
+    mode=$(stat -c '%a' -- "$dir" 2>/dev/null) || return 1
+    [[ $mode =~ ^[0-7]+$ ]] || return 1
+    if (( (8#$mode & 8#077) != 0 )); then
+        return 1
+    fi
+    (( (8#$mode & 8#700) == 8#700 ))
+}
+
+resolve_runtime_dir() {
+    local xdg="${XDG_RUNTIME_DIR:-}"
+    if [[ -n $xdg && $xdg == /* ]] && check_private_dir "$xdg"; then
+        printf '%s\n' "$xdg"
+        return 0
+    fi
+
+    local base="${TMPDIR:-/tmp}"
+    if [[ -z $base || $base != /* || ! -d $base ]]; then
+        base=/tmp
+    fi
+    local dir="$base/$RUNTIME_FALLBACK_PREFIX-$(id -u)"
+    if [[ -L $dir ]]; then
+        return 1
+    fi
+    if [[ ! -e $dir ]]; then
+        (umask 077; mkdir -m 700 -- "$dir") 2>/dev/null || true
+    fi
+    if ! check_private_dir "$dir"; then
+        if [[ -d $dir && ! -L $dir && -O $dir ]]; then
+            chmod 700 -- "$dir" 2>/dev/null || true
+        fi
+    fi
+    check_private_dir "$dir" || return 1
+    printf '%s\n' "$dir"
+}
+
+create_private_file() {
+    local file=$1 mode
+    if [[ -L $file ]]; then
+        return 1
+    fi
+    if [[ -e $file ]]; then
+        [[ -f $file && -O $file ]] || return 1
+        mode=$(stat -c '%a' -- "$file" 2>/dev/null) || return 1
+        [[ $mode =~ ^[0-7]+$ ]] || return 1
+        if (( (8#$mode & 8#077) != 0 || (8#$mode & 8#600) != 8#600 )); then
+            chmod 600 -- "$file" 2>/dev/null || return 1
+        fi
+    else
+        (umask 077; : >>"$file") 2>/dev/null || return 1
+        [[ -f $file && ! -L $file && -O $file ]] || return 1
+    fi
+    return 0
+}
+
+is_live_owned_process() {
+    local pid=$1 state
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ -d /proc/$pid && -O /proc/$pid ]] || return 1
+    state=$(awk '/^State:/{print $2; exit}' "/proc/$pid/status" 2>/dev/null) || return 1
+    if [[ -z $state || $state == Z || $state == X ]]; then
+        return 1
+    fi
+    return 0
+}
+
+resolve_interpreter_path() {
+    local candidate
+    candidate=$(command -v "$PYTHON_BIN" 2>/dev/null) || return 1
+    [[ -n $candidate ]] || return 1
+    readlink -f -- "$candidate" 2>/dev/null || printf '%s\n' "$candidate"
+}
+
+is_our_garland_pid() {
+    local pid=$1
+    is_live_owned_process "$pid" || return 1
+
+    local -a args=()
+    mapfile -d '' -t args < "/proc/$pid/cmdline" 2>/dev/null || return 1
+    (( ${#args[@]} >= 2 )) || return 1
+
+    local cwd=""
+    cwd=$(readlink -f -- "/proc/$pid/cwd" 2>/dev/null) || cwd=""
+
+    # Интерпретатор: стандартный python* или тот, которым запускает toggle
+    # (GARLAND_PYTHON может быть нестандартным именем/путём/симлинком).
+    local exe_base=${args[0]##*/}
+    local proc_exe candidate interpreter_ok=0
+    proc_exe=$(readlink -f -- "/proc/$pid/exe" 2>/dev/null) || proc_exe=""
+    if [[ $exe_base == python* ]]; then
+        interpreter_ok=1
+    fi
+    if [[ -n ${PYTHON_REAL:-} && -n $proc_exe && $proc_exe == "$PYTHON_REAL" ]]; then
+        interpreter_ok=1
+    fi
+    if (( interpreter_ok == 0 )) && [[ -n ${PYTHON_REAL:-} ]]; then
+        if [[ ${args[0]} == */* ]]; then
+            if [[ ${args[0]} == /* ]]; then
+                candidate=$(readlink -f -- "${args[0]}" 2>/dev/null) || candidate=""
+            elif [[ -n $cwd ]]; then
+                candidate=$(readlink -f -- "$cwd/${args[0]}" 2>/dev/null) || candidate=""
+            fi
+        else
+            candidate=$(command -v "${args[0]}" 2>/dev/null) || candidate=""
+            if [[ -n $candidate ]]; then
+                candidate=$(readlink -f -- "$candidate" 2>/dev/null) || candidate=""
+            fi
+        fi
+        if [[ -n $candidate && $candidate == "$PYTHON_REAL" ]]; then
+            interpreter_ok=1
+        fi
+    fi
+    if (( interpreter_ok == 0 )); then
+        return 1
+    fi
+
+    # Разбираем опции Python как кластеры коротких флагов:
+    # -c/-m (в т.ч. -cCODE, -mMOD, -ucCODE) означают код/модуль, а не скрипт;
+    # -W/-X/-Q могут брать значение следующим аргументом или хвостом токена.
+    local i=1 argc=${#args[@]} arg script_arg=""
+    local j ch rest consume_next
+    while (( i < argc )); do
+        arg=${args[$i]}
+        if [[ $arg == "--" ]]; then
+            i=$((i + 1))
+            if (( i < argc )); then
+                script_arg=${args[$i]}
+            fi
+            break
+        fi
+        if [[ $arg == "--check-hash-based-pycs" ]]; then
+            i=$((i + 2))
+            continue
+        fi
+        if [[ $arg == --* ]]; then
+            i=$((i + 1))
+            continue
+        fi
+        if [[ $arg == -* && $arg != "-" ]]; then
+            j=1
+            consume_next=0
+            while (( j < ${#arg} )); do
+                ch=${arg:$j:1}
+                case $ch in
+                    c|m)
+                        return 1
+                        ;;
+                    W|X|Q)
+                        rest=${arg:$((j + 1))}
+                        if [[ -z $rest ]]; then
+                            consume_next=1
+                        fi
+                        j=${#arg}
+                        break
+                        ;;
+                    *)
+                        j=$((j + 1))
+                        ;;
+                esac
+            done
+            if (( consume_next )); then
+                i=$((i + 2))
+            else
+                i=$((i + 1))
+            fi
+            continue
+        fi
+        script_arg=$arg
+        break
+    done
+    [[ -n $script_arg ]] || return 1
+
+    # Канонизируем и абсолютные, и относительные пути (symlink, /./, .., пробелы).
+    local script_canon arg_path candidate_script
+    script_canon=$(readlink -f -- "$GARLAND_SCRIPT" 2>/dev/null) || script_canon=$GARLAND_SCRIPT
+    if [[ $script_arg == /* ]]; then
+        arg_path=$script_arg
+    else
+        [[ -n $cwd ]] || return 1
+        arg_path="$cwd/$script_arg"
+    fi
+    candidate_script=$(readlink -f -- "$arg_path" 2>/dev/null) || candidate_script=""
+    if [[ -n $candidate_script && $candidate_script == "$script_canon" ]]; then
+        return 0
+    fi
+    return 1
+}
+
+read_pid_content() {
+    PID_FILE_CONTENT=""
+    if [[ ! -e $PID_FILE && ! -L $PID_FILE ]]; then
+        return 1
+    fi
+    if [[ -L $PID_FILE || ! -f $PID_FILE || ! -O $PID_FILE ]]; then
+        fail "unsafe pid file: $PID_FILE"
+    fi
+    IFS= read -r PID_FILE_CONTENT <"$PID_FILE" || true
+    return 0
+}
+
+remove_pid_file_if_content() {
+    local expected=$1 current=""
+    if [[ ! -e $PID_FILE && ! -L $PID_FILE ]]; then
+        return 0
+    fi
+    if [[ -L $PID_FILE || ! -f $PID_FILE || ! -O $PID_FILE ]]; then
+        fail "refusing to remove unsafe pid file: $PID_FILE"
+    fi
+    IFS= read -r current <"$PID_FILE" || true
+    if [[ $current == "$expected" ]]; then
+        rm -f -- "$PID_FILE" || fail "cannot remove pid file: $PID_FILE"
+    fi
+}
+
+instance_lock_is_held() {
+    if [[ ! -e $INSTANCE_LOCK_FILE && ! -L $INSTANCE_LOCK_FILE ]]; then
+        return 1
+    fi
+    if [[ -L $INSTANCE_LOCK_FILE || ! -f $INSTANCE_LOCK_FILE || ! -O $INSTANCE_LOCK_FILE ]]; then
+        return 0
+    fi
+    if flock -n "$INSTANCE_LOCK_FILE" true 2>/dev/null; then
+        return 1
+    fi
+    return 0
+}
+
+stop_garland() {
+    local pid=$1 ticks i
+    log_msg "stopping garland pid=$pid"
+    kill -TERM "$pid" 2>/dev/null || true
+
+    ticks=$(( SIGTERM_TIMEOUT_MS / POLL_INTERVAL_MS ))
+    for ((i = 0; i < ticks; i++)); do
+        if ! is_our_garland_pid "$pid"; then
+            return 0
+        fi
+        sleep "$POLL_SLEEP"
+    done
+
+    if is_our_garland_pid "$pid"; then
+        log_msg "garland pid=$pid did not exit after SIGTERM; sending SIGKILL"
+        kill -KILL "$pid" 2>/dev/null || true
+        ticks=$(( SIGKILL_TIMEOUT_MS / POLL_INTERVAL_MS ))
+        for ((i = 0; i < ticks; i++)); do
+            if ! is_our_garland_pid "$pid"; then
+                return 0
+            fi
+            sleep "$POLL_SLEEP"
+        done
+    fi
+    if is_our_garland_pid "$pid"; then
+        return 1
+    fi
+    return 0
+}
+
+read_launch_pid() {
+    local file=$1 content=""
+    if [[ -z $file || -L $file || ! -f $file || ! -O $file ]]; then
+        return 1
+    fi
+    IFS= read -r content <"$file" || true
+    if [[ ! $content =~ ^[1-9][0-9]*$ ]]; then
+        return 1
+    fi
+    printf '%s\n' "$content"
+}
+
+remove_launch_pid_file() {
+    local file=$1
+    if [[ -n $file && ! -L $file && -f $file && -O $file ]]; then
+        rm -f -- "$file" 2>/dev/null || true
+    fi
+}
+
+cleanup_failed_start() {
+    local launch_pid_file=$1 launched_pid="" pid tick
+    if [[ -n $launch_pid_file ]]; then
+        for tick in 1 2 3 4 5; do
+            if launched_pid=$(read_launch_pid "$launch_pid_file"); then
+                break
+            fi
+            sleep 0.05
+        done
+    fi
+    if [[ -n $launched_pid ]] && is_our_garland_pid "$launched_pid"; then
+        stop_garland "$launched_pid" || true
+    fi
+    if read_pid_content; then
+        pid=$PID_FILE_CONTENT
+        if [[ $pid =~ ^[1-9][0-9]*$ ]]; then
+            if [[ -n $launched_pid && $pid == "$launched_pid" ]]; then
+                if is_our_garland_pid "$pid"; then
+                    stop_garland "$pid" || true
+                fi
+                remove_pid_file_if_content "$pid"
+            elif ! is_our_garland_pid "$pid" && ! is_live_owned_process "$pid"; then
+                remove_pid_file_if_content "$pid"
+            fi
+        fi
+    fi
+}
+
+start_garland() {
+    log_msg "starting garland: $GARLAND_SCRIPT"
+    local launch_pid_file=""
+    if command -v mktemp >/dev/null 2>&1; then
+        launch_pid_file=$(mktemp "$RUNTIME_DIR/.garland.launch.XXXXXX" 2>/dev/null) || launch_pid_file=""
+        if [[ -n $launch_pid_file ]]; then
+            chmod 600 -- "$launch_pid_file" 2>/dev/null || true
+        fi
+    fi
+    (
+        umask 077
+        exec 9>&-
+        exec </dev/null
+        exec >/dev/null 2>&1
+        exec setsid -f -- "$PYTHON_BIN" -c "$SAFE_EXEC_HELPER" \
+            "$launch_pid_file" "$LOG_FILE" "$PYTHON_BIN" "$GARLAND_SCRIPT"
+    ) &
+
+    local ticks=$(( START_TIMEOUT_MS / POLL_INTERVAL_MS ))
+    local i pid=""
+    for ((i = 0; i < ticks; i++)); do
+        if read_pid_content; then
+            if [[ $PID_FILE_CONTENT =~ ^[1-9][0-9]*$ ]] && is_our_garland_pid "$PID_FILE_CONTENT"; then
+                pid=$PID_FILE_CONTENT
+                break
+            fi
+        fi
+        sleep "$POLL_SLEEP"
+    done
+
+    if [[ -z $pid ]]; then
+        cleanup_failed_start "$launch_pid_file"
+        remove_launch_pid_file "$launch_pid_file"
+        log_msg "garland failed to start within ${START_TIMEOUT_MS}ms; see $LOG_FILE"
+        printf 'toggle-garland: garland failed to start; see %s\n' "$LOG_FILE" >&2
+        return 1
+    fi
+    remove_launch_pid_file "$launch_pid_file"
+
+    sleep "$STARTUP_STABILITY_SLEEP"
+    if ! is_our_garland_pid "$pid"; then
+        log_msg "garland pid=$pid exited during startup; see $LOG_FILE"
+        remove_pid_file_if_content "$pid"
+        printf 'toggle-garland: garland exited during startup; see %s\n' "$LOG_FILE" >&2
+        return 1
+    fi
+    log_msg "started garland pid=$pid"
+    return 0
+}
+
+RUNTIME_DIR=$(resolve_runtime_dir) || {
+    printf 'toggle-garland: cannot resolve private runtime directory\n' >&2
+    exit 1
+}
+
+INSTANCE_LOCK_FILE="$RUNTIME_DIR/$INSTANCE_LOCK_FILE_NAME"
+PID_FILE="$RUNTIME_DIR/$PID_FILE_NAME"
+LOCK_FILE="$RUNTIME_DIR/$LOCK_FILE_NAME"
+LOG_FILE="$RUNTIME_DIR/$LOG_FILE_NAME"
+
+create_private_file "$LOG_FILE" || fail "cannot create log file: $LOG_FILE"
+create_private_file "$LOCK_FILE" || fail "cannot create lock file: $LOCK_FILE"
+
+umask 077
+exec 9>>"$LOCK_FILE" || fail "cannot open lock file: $LOCK_FILE"
+flock -x 9 || fail "cannot acquire toggle lock: $LOCK_FILE"
+
+GARLAND_SCRIPT="${GARLAND_SCRIPT:-$DEFAULT_GARLAND_SCRIPT}"
+if [[ ! -f $GARLAND_SCRIPT ]]; then
+    fail "garland script not found: $GARLAND_SCRIPT"
+fi
+GARLAND_SCRIPT=$(readlink -f -- "$GARLAND_SCRIPT") || fail "cannot resolve garland script path"
+if [[ ! -r $GARLAND_SCRIPT ]]; then
+    fail "garland script is not readable: $GARLAND_SCRIPT"
+fi
+
+PYTHON_REAL=$(resolve_interpreter_path 2>/dev/null) || PYTHON_REAL=""
+
+if read_pid_content; then
+    pid_content=$PID_FILE_CONTENT
+    if [[ $pid_content =~ ^[1-9][0-9]*$ ]] && is_our_garland_pid "$pid_content"; then
+        if ! stop_garland "$pid_content"; then
+            fail "failed to stop garland pid=$pid_content"
+        fi
+        remove_pid_file_if_content "$pid_content"
+        log_msg "stopped garland pid=$pid_content"
+        exit 0
+    fi
+    if [[ $pid_content =~ ^[1-9][0-9]*$ ]] && is_live_owned_process "$pid_content" && instance_lock_is_held; then
+        fail "pid file $PID_FILE points to live process $pid_content not matching $GARLAND_SCRIPT; refusing to remove it"
+    fi
+    log_msg "removing stale pid file: ${pid_content:-<empty>}"
+    remove_pid_file_if_content "$pid_content"
+fi
+
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    fail "python interpreter not found: $PYTHON_BIN"
+fi
+if ! command -v setsid >/dev/null 2>&1; then
+    fail "setsid not found"
+fi
+
+start_garland || exit 1
+exit 0
